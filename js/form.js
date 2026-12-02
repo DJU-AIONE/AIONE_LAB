@@ -14,7 +14,7 @@
   // 구글 앱스 스크립트 배포 후 발급받은 웹앱 URL을 아래 따옴표 안에 입력해 주시거나,
   // 웹사이트 관리자 포털 설정창에서 등록하면 자동으로 연동됩니다.
   // ==========================================================================
-  const GAS_WEBAPP_URL = "여기에_배포된_GAS_URL_입력";
+  const GAS_WEBAPP_URL = "https://script.google.com/macros/s/AKfycbw342GQYV2ewWYqnVKSFDhzMhg_POzHXQt5A24cWTbMt-7M41zqRc5ozdbjhbaeNjGL/exec";
   const CONTACT_EMAIL = "och7905@naver.com";
 
   // 활성화된 GAS URL 취득 (관리자 포털 설정값 우선)
