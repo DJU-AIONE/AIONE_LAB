@@ -77,12 +77,39 @@ function getApplicationDriveFolder() {
  * ----------------------------------------------------------------------------
  */
 function doPost(e) {
+  const lock = LockService.getScriptLock();
+  let lockAcquired = false;
+  try {
+    lockAcquired = lock.tryLock(15000);
+  } catch (lockErr) {
+    Logger.log('ScriptLock warning: ' + lockErr);
+  }
+
   try {
     let data = {};
     if (e && e.postData && e.postData.contents) {
       data = JSON.parse(e.postData.contents);
     } else if (e && e.parameter) {
       data = e.parameter;
+    }
+
+    // 중복 요청 방지 (동일 submission_id로 재전송된 경우 5분 내 중복 저장/메일 차단)
+    const submissionId = String(data.submission_id || '').trim();
+    if (submissionId) {
+      try {
+        const cache = CacheService.getScriptCache();
+        if (cache.get('sub_' + submissionId)) {
+          return ContentService.createTextOutput(JSON.stringify({
+            status: 'success',
+            duplicate_ignored: true,
+            sheet_saved: true,
+            message: '이미 정상 접수된 지원서입니다.'
+          })).setMimeType(ContentService.MimeType.JSON);
+        }
+        cache.put('sub_' + submissionId, '1', 300);
+      } catch (cacheErr) {
+        Logger.log('CacheService warning: ' + cacheErr);
+      }
     }
 
     const name = (data.name || '지원자').trim();
@@ -101,70 +128,78 @@ function doPost(e) {
     const interviewTimes = (data.interview_available_times || '-').trim();
     const portfolioLinks = (data.portfolio_links || '없음').trim();
     const submitDate = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy. MM. dd HH:mm');
+    const uniqueSuffix = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyyMMdd_HHmmss');
 
     // Step A. 구글 드라이브 지정 폴더 접근
-    const driveFolder = getApplicationDriveFolder();
-
-    const pdfFileName = 'AIONE_지원서_' + studentId + '_' + name + '.pdf';
-    let pdfFile = null;
-
-    // Step B-1. 프론트엔드에서 2-Page 공식 PDF 바이너리(Base64)가 전달된 경우 (100% 무손실 복원)
-    if (data.pdf_base64 && String(data.pdf_base64).length > 50) {
-      try {
-        let rawB64 = String(data.pdf_base64).trim();
-        if (rawB64.indexOf(',') !== -1) {
-          rawB64 = rawB64.split(',')[1];
-        }
-        rawB64 = rawB64.replace(/\s/g, '');
-        const decodedBytes = Utilities.base64Decode(rawB64);
-        const restoredBlob = Utilities.newBlob(decodedBytes, 'application/pdf', pdfFileName);
-        pdfFile = driveFolder.createFile(restoredBlob);
-        Logger.log('Successfully created PDF from base64: ' + pdfFileName);
-      } catch (decodeErr) {
-        Logger.log('Base64 decode warning: ' + decodeErr);
-      }
+    let driveFolder = null;
+    try {
+      driveFolder = getApplicationDriveFolder();
+    } catch (folderErr) {
+      Logger.log('Drive folder error: ' + folderErr);
     }
 
-    // Step B-2. Base64가 없거나 실패한 경우 GAS 자체 HTML -> PDF 엔진 실행 (Fallback)
-    if (!pdfFile) {
-      try {
-        const htmlTemplate = buildApplicationHtml({
-          name,
-          studentId,
-          grade,
-          phone,
-          military,
-          keywordIntro,
-          motivation,
-          problemSolving,
-          studyPlan,
-          expectation,
-          careerPlan,
-          techStack,
-          desiredActivities,
-          interviewTimes,
-          portfolioLinks,
-          submitDate
-        });
+    const pdfFileName = 'AIONE_지원서_' + studentId + '_' + name + '_' + uniqueSuffix + '.pdf';
+    let pdfFile = null;
 
-        let fallbackBlob = null;
+    if (driveFolder) {
+      // Step B-1. 프론트엔드에서 2-Page 공식 PDF 바이너리(Base64)가 전달된 경우 (100% 무손실 복원)
+      if (data.pdf_base64 && String(data.pdf_base64).length > 50) {
         try {
-          fallbackBlob = Utilities.newBlob(htmlTemplate, 'text/html', 'app.html')
-            .getAs('application/pdf')
-            .setName(pdfFileName);
-        } catch (blobErr) {
-          Logger.log('Utilities.newBlob fallback error: ' + blobErr);
-          fallbackBlob = HtmlService.createHtmlOutput(htmlTemplate)
-            .getAs('application/pdf')
-            .setName(pdfFileName);
+          let rawB64 = String(data.pdf_base64).trim();
+          if (rawB64.indexOf(',') !== -1) {
+            rawB64 = rawB64.split(',')[1];
+          }
+          rawB64 = rawB64.replace(/\s/g, '');
+          const decodedBytes = Utilities.base64Decode(rawB64);
+          const restoredBlob = Utilities.newBlob(decodedBytes, 'application/pdf', pdfFileName);
+          pdfFile = driveFolder.createFile(restoredBlob);
+          Logger.log('Successfully created PDF from base64: ' + pdfFileName);
+        } catch (decodeErr) {
+          Logger.log('Base64 decode warning: ' + decodeErr);
         }
+      }
 
-        if (fallbackBlob) {
-          pdfFile = driveFolder.createFile(fallbackBlob);
-          Logger.log('Successfully created PDF from HTML fallback: ' + pdfFileName);
+      // Step B-2. Base64가 없거나 실패한 경우 GAS 자체 HTML -> PDF 엔진 실행 (Fallback)
+      if (!pdfFile) {
+        try {
+          const htmlTemplate = buildApplicationHtml({
+            name,
+            studentId,
+            grade,
+            phone,
+            military,
+            keywordIntro,
+            motivation,
+            problemSolving,
+            studyPlan,
+            expectation,
+            careerPlan,
+            techStack,
+            desiredActivities,
+            interviewTimes,
+            portfolioLinks,
+            submitDate
+          });
+
+          let fallbackBlob = null;
+          try {
+            fallbackBlob = Utilities.newBlob(htmlTemplate, 'text/html', 'app.html')
+              .getAs('application/pdf')
+              .setName(pdfFileName);
+          } catch (blobErr) {
+            Logger.log('Utilities.newBlob fallback error: ' + blobErr);
+            fallbackBlob = HtmlService.createHtmlOutput(htmlTemplate)
+              .getAs('application/pdf')
+              .setName(pdfFileName);
+          }
+
+          if (fallbackBlob) {
+            pdfFile = driveFolder.createFile(fallbackBlob);
+            Logger.log('Successfully created PDF from HTML fallback: ' + pdfFileName);
+          }
+        } catch (htmlErr) {
+          Logger.log('HTML to PDF fallback warning: ' + htmlErr);
         }
-      } catch (htmlErr) {
-        Logger.log('HTML to PDF fallback warning: ' + htmlErr);
       }
     }
 
@@ -177,23 +212,8 @@ function doPost(e) {
       pdfUrl = pdfFile.getUrl();
     }
 
-    // Step D. 랩장 이메일로 즉시 알림 발송
-    sendLeaderNotification({
-      name,
-      studentId,
-      grade,
-      phone,
-      military,
-      keywordIntro,
-      techStack,
-      interviewTimes,
-      portfolioLinks,
-      pdfUrl,
-      submitDate
-    });
-
-    // Step E. 스프레드시트에 행 추가
-    appendApplicantToSheet({
+    // Step D. 스프레드시트에 행 추가 (이메일 발송 실패가 시트 저장을 막지 않도록 먼저 실행)
+    const sheetResult = appendApplicantToSheet({
       submitDate,
       name,
       studentId,
@@ -213,19 +233,50 @@ function doPost(e) {
       pdfUrl
     });
 
+    // Step E. 랩장 이메일로 즉시 알림 발송 (실패해도 시트/드라이브 저장 결과는 유지)
+    let emailResult = { sent: false, error: '' };
+    try {
+      emailResult = sendLeaderNotification({
+        name,
+        studentId,
+        grade,
+        phone,
+        military,
+        keywordIntro,
+        techStack,
+        interviewTimes,
+        portfolioLinks,
+        pdfUrl,
+        submitDate
+      });
+    } catch (mailErr) {
+      emailResult = { sent: false, error: mailErr ? mailErr.toString() : 'Unknown mail error' };
+      Logger.log('sendLeaderNotification error: ' + emailResult.error);
+    }
+
     return ContentService.createTextOutput(JSON.stringify({
       status: 'success',
-      message: '지원서가 드라이브에 안전하게 저장되었으며 랩장님께 알림이 발송되었습니다.',
+      message: '지원서가 안전하게 접수되었습니다.',
+      sheet_saved: !!(sheetResult && sheetResult.saved),
+      sheet_error: sheetResult && sheetResult.error ? sheetResult.error : '',
+      email_sent: !!emailResult.sent,
+      email_error: emailResult.error || '',
       pdf_url: pdfUrl,
       name: name,
-      student_id: studentId
+      student_id: studentId,
+      submitted_at: submitDate
     })).setMimeType(ContentService.MimeType.JSON);
 
   } catch (error) {
+    Logger.log('doPost fatal error: ' + error);
     return ContentService.createTextOutput(JSON.stringify({
       status: 'error',
       message: error.toString()
     })).setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    if (lockAcquired) {
+      try { lock.releaseLock(); } catch (_) {}
+    }
   }
 }
 
@@ -238,12 +289,25 @@ function doPost(e) {
 function doGet(e) {
   const action = (e && e.parameter && e.parameter.action) || 'ping';
 
-  // 1. 단순 핑 테스트
+  // 1. 단순 핑 테스트 (이메일 발송 권한/잔여 쿼터 상태도 함께 진단)
   if (action === 'ping') {
+    let mailAuthorized = false;
+    let mailQuota = null;
+    let mailError = '';
+    try {
+      mailQuota = MailApp.getRemainingDailyQuota();
+      mailAuthorized = true;
+    } catch (mErr) {
+      mailError = mErr ? mErr.toString() : 'MailApp unauthorized';
+    }
+
     return ContentService.createTextOutput(JSON.stringify({
       status: 'success',
       service: 'AIONE LAB Application & PDF System',
-      version: '2026.1'
+      version: '2026.2',
+      mail_authorized: mailAuthorized,
+      mail_quota: mailQuota,
+      mail_error: mailError
     })).setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -332,15 +396,28 @@ function doGet(e) {
 
     const targetStudentId = (e.parameter.student_id || '').trim();
     const targetName = (e.parameter.name || '').trim();
+    const targetSubmittedAt = (e.parameter.submitted_at || '').trim();
+
+    const lock = LockService.getScriptLock();
+    let lockAcquired = false;
+    try {
+      lockAcquired = lock.tryLock(10000);
+    } catch (_) {}
 
     var deleted = false;
-    if (targetStudentId.indexOf(',') !== -1) {
-      var ids = targetStudentId.split(',').map(function(s) { return s.trim(); }).filter(Boolean);
-      ids.forEach(function(id) {
-        if (deleteApplicantFromSheet(id, '')) deleted = true;
-      });
-    } else {
-      deleted = deleteApplicantFromSheet(targetStudentId, targetName);
+    try {
+      if (targetStudentId.indexOf(',') !== -1) {
+        var ids = targetStudentId.split(',').map(function(s) { return s.trim(); }).filter(Boolean);
+        ids.forEach(function(id) {
+          if (deleteApplicantFromSheet(id, '', '')) deleted = true;
+        });
+      } else {
+        deleted = deleteApplicantFromSheet(targetStudentId, targetName, targetSubmittedAt);
+      }
+    } finally {
+      if (lockAcquired) {
+        try { lock.releaseLock(); } catch (_) {}
+      }
     }
 
     return ContentService.createTextOutput(JSON.stringify({
@@ -363,6 +440,14 @@ function doGet(e) {
  */
 function sendLeaderNotification(info) {
   const subject = '[AIONE LAB] 신규 지원서 접수 알림 (' + info.name + ' / ' + info.studentId + ' / ' + info.grade + ')';
+
+  const actionBlockHtml = info.pdfUrl
+    ? `<a href="${info.pdfUrl}" target="_blank" style="display: inline-block; background-color: #0284c7; color: #ffffff; text-decoration: none; padding: 13px 28px; font-size: 13.5px; font-weight: 700; border-radius: 8px; box-shadow: 0 4px 12px rgba(2, 132, 199, 0.25);">
+         📄 구글 드라이브 공식 지원서 PDF 열람하기
+       </a>`
+    : `<p style="font-size: 12px; color: #b45309; background: #fef3c7; padding: 10px 14px; border-radius: 6px; display: inline-block; margin: 0;">
+         ⚠️ PDF 파일 링크가 생성되지 않았습니다. 구글 스프레드시트 및 관리자 포털에서 지원 내용을 확인해주세요.
+       </p>`;
 
   const htmlBody = `
     <div style="font-family: 'Apple SD Gothic Neo', Pretendard, sans-serif; max-width: 620px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; color: #1e293b;">
@@ -423,9 +508,7 @@ function sendLeaderNotification(info) {
 
       <!-- Action Button -->
       <div style="text-align: center; margin: 26px 0 20px 0;">
-        <a href="${info.pdfUrl}" target="_blank" style="display: inline-block; background-color: #0284c7; color: #ffffff; text-decoration: none; padding: 13px 28px; font-size: 13.5px; font-weight: 700; border-radius: 8px; box-shadow: 0 4px 12px rgba(2, 132, 199, 0.25);">
-          📄 구글 드라이브 공식 지원서 PDF 열람하기
-        </a>
+        ${actionBlockHtml}
       </div>
 
       <!-- Footer Note -->
@@ -436,15 +519,43 @@ function sendLeaderNotification(info) {
     </div>
   `;
 
+  const plainBody = [
+    '[AIONE LAB] 2026 연구원 신규 지원서 접수 알림',
+    '',
+    '- 성명 / 학번: ' + info.name + ' (' + info.studentId + ')',
+    '- 지원구분 / 학년: ' + info.grade,
+    '- 연락처: ' + info.phone,
+    '- 병역 구분: ' + info.military,
+    '- 표현 단어: ' + info.keywordIntro,
+    '- 면접 가능 시간대: ' + info.interviewTimes,
+    '- 기술 스택: ' + info.techStack,
+    '- 포트폴리오: ' + info.portfolioLinks,
+    '- 접수 일시: ' + info.submitDate,
+    '- PDF 열람 링크: ' + (info.pdfUrl || '미생성 (스프레드시트 확인)')
+  ].join('\n');
+
   // 이메일 수신자 파싱 (배열 또는 쉼표 구분 문자열 지원)
   var targetEmails = (typeof NOTIFICATION_EMAILS !== 'undefined' ? NOTIFICATION_EMAILS : NOTIFICATION_EMAIL);
-  var recipientString = Array.isArray(targetEmails) ? targetEmails.join(',') : String(targetEmails || 'och7905@naver.com');
+  var rawList = Array.isArray(targetEmails) ? targetEmails : String(targetEmails || 'och7905@naver.com').split(',');
+  var cleanRecipients = rawList.map(function(addr) { return String(addr || '').trim(); }).filter(Boolean);
+  if (cleanRecipients.length === 0) cleanRecipients = ['och7905@naver.com'];
+  var recipientString = cleanRecipients.join(',');
+
+  var remainingQuota = MailApp.getRemainingDailyQuota();
+  if (remainingQuota <= 0) {
+    throw new Error('Google Apps Script 일일 이메일 발송 한도(Daily Quota)가 소진되었습니다.');
+  }
 
   MailApp.sendEmail({
     to: recipientString,
     subject: subject,
-    htmlBody: htmlBody
+    body: plainBody,
+    htmlBody: htmlBody,
+    name: 'AIONE LAB 지원시스템'
   });
+
+  Logger.log('Notification email sent to: ' + recipientString + ' (remaining quota: ' + (remainingQuota - 1) + ')');
+  return { sent: true, recipients: recipientString, remainingQuota: remainingQuota - 1, error: '' };
 }
 
 
@@ -753,7 +864,9 @@ function getTargetSheet() {
 function appendApplicantToSheet(item) {
   try {
     const sheet = getTargetSheet();
-    if (!sheet) return;
+    if (!sheet) {
+      return { saved: false, rowNum: -1, error: '활성화된 스프레드시트를 찾을 수 없습니다.' };
+    }
 
     const hyperlinkFormula = item.pdfUrl ? '=HYPERLINK("' + item.pdfUrl + '", "📄 PDF 열람")' : '저장 실패';
 
@@ -793,8 +906,10 @@ function appendApplicantToSheet(item) {
         Logger.log('Set formula error: ' + fErr);
       }
     }
+    return { saved: true, rowNum: newRowNum, error: '' };
   } catch (err) {
     Logger.log('Spreadsheet appendRow warning: ' + err);
+    return { saved: false, rowNum: -1, error: err ? err.toString() : 'appendRow error' };
   }
 }
 
@@ -1053,8 +1168,15 @@ function fetchApplicantsFromSheet() {
       const row = data[i];
       if (!row[1] && !row[2]) continue;
 
+      let formattedDate = '';
+      if (row[0] instanceof Date) {
+        formattedDate = Utilities.formatDate(row[0], 'Asia/Seoul', 'yyyy. MM. dd HH:mm');
+      } else if (row[0]) {
+        formattedDate = String(row[0]);
+      }
+
       result.push({
-        submitted_at: row[0] ? String(row[0]) : '',
+        submitted_at: formattedDate,
         name: row[1] ? String(row[1]) : '',
         student_id: row[2] ? String(row[2]) : '',
         grade: row[3] ? String(row[3]) : '',
@@ -1081,7 +1203,7 @@ function fetchApplicantsFromSheet() {
   }
 }
 
-function deleteApplicantFromSheet(studentId, name) {
+function deleteApplicantFromSheet(studentId, name, submittedAt) {
   try {
     const sheet = getTargetSheet();
     if (!sheet) return false;
@@ -1092,17 +1214,25 @@ function deleteApplicantFromSheet(studentId, name) {
     const numRows = lastRow - 1;
     const data = sheet.getRange(2, 1, numRows, 18).getValues();
     const formulas = sheet.getRange(2, 1, numRows, 18).getFormulas();
+    const targetSubmittedAt = String(submittedAt || '').trim();
 
-    for (let i = 0; i < numRows; i++) {
+    for (let i = numRows - 1; i >= 0; i--) {
+      const rowRawDate = data[i][0] instanceof Date
+        ? Utilities.formatDate(data[i][0], 'Asia/Seoul', 'yyyy. MM. dd HH:mm')
+        : String(data[i][0] || '').trim();
       const rowName = String(data[i][1] || '').trim();
       const rowId = String(data[i][2] || '').trim();
       const combinedPdf = String(formulas[i][16] || '') + ' ' + String(data[i][17] || '') + ' ' + String(data[i][16] || '');
 
-      if (rowId === studentId || (name && rowName === name)) {
+      const idMatches = studentId ? (rowId === studentId) : (!name || rowName === name);
+      const nameMatches = !name || rowName === name;
+      const dateMatches = !targetSubmittedAt || rowRawDate === targetSubmittedAt || String(data[i][0] || '').trim() === targetSubmittedAt;
+
+      if (idMatches && nameMatches && dateMatches) {
         // 1. 스프레드시트에서 행 삭제
         sheet.deleteRow(i + 2);
 
-        // 2. 구글 드라이브에서도 해당 PDF 파일 삭제(휴지통 이동)
+        // 2. 구글 드라이브에서도 해당 PDF 파일만 안전하게 삭제(휴지통 이동)
         deletePdfFromDrive(rowId, rowName, combinedPdf);
         return true;
       }
@@ -1116,32 +1246,33 @@ function deleteApplicantFromSheet(studentId, name) {
 
 function deletePdfFromDrive(studentId, name, pdfUrl) {
   try {
-    // 1. pdfUrl에서 파일 ID 추출하여 휴지통 이동
+    let trashedById = false;
+
+    // 1. pdfUrl에서 정확한 파일 ID 추출하여 해당 파일만 휴지통 이동
     if (pdfUrl) {
       const match = pdfUrl.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
       if (match && match[1]) {
         try {
           const file = DriveApp.getFileById(match[1]);
-          if (file) file.setTrashed(true);
+          if (file) {
+            file.setTrashed(true);
+            trashedById = true;
+          }
         } catch (_) {}
       }
     }
 
-    // 2. 구글 드라이브 폴더에서 학번/이름 매칭 파일 검색하여 휴지통 이동
-    try {
-      const folder = DriveApp.getFolderById(DRIVE_FOLDER_ID);
-      const files = folder.getFiles();
-      while (files.hasNext()) {
-        const file = files.next();
-        const fname = file.getName();
-        if (fname.toLowerCase().indexOf('.pdf') !== -1) {
-          if ((studentId && studentId !== '학번미입력' && fname.indexOf(studentId) !== -1) || 
-              (name && name !== '지원자' && fname.indexOf(name) !== -1)) {
-            file.setTrashed(true);
-          }
+    // 2. URL로 삭제하지 못한 경우에만, 학번과 성명이 모두 일치하는 파일명 검색
+    if (!trashedById && studentId && name) {
+      try {
+        const folder = getApplicationDriveFolder();
+        const exactLegacyName = 'AIONE_지원서_' + studentId + '_' + name + '.pdf';
+        const files = folder.getFilesByName(exactLegacyName);
+        if (files.hasNext()) {
+          files.next().setTrashed(true);
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
   } catch (err) {
     Logger.log('deletePdfFromDrive warning: ' + err);
   }
@@ -1263,6 +1394,43 @@ function testCreateDrivePdfDirectly() {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     if (ss) {
       ss.toast('🎉 [' + folder.getName() + '] 폴더에 테스트 PDF가 생성되었습니다! 드라이브를 확인하세요.', '드라이브 연동 성공', 6);
+    }
+  } catch (_) {}
+}
+
+/**
+ * ----------------------------------------------------------------------------
+ * [원클릭 알림 이메일 권한 승인 및 발송 테스트 함수]
+ * Apps Script 편집기 상단 함수 선택창에서 'testEmailNotification' 선택 후 [실행]을 누르면
+ * 1) 구글 MailApp 이메일 발송 권한을 즉시 승인받고,
+ * 2) NOTIFICATION_EMAILS 주소로 테스트 알림 메일을 발송하여 정상 수신 여부를 확인합니다.
+ * ----------------------------------------------------------------------------
+ */
+function testEmailNotification() {
+  Logger.log('=== [AIONE LAB] 알림 이메일 발송 테스트 시작 ===');
+  const nowStr = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy. MM. dd HH:mm');
+  const quotaBefore = MailApp.getRemainingDailyQuota();
+  Logger.log('발송 전 잔여 일일 이메일 쿼터: ' + quotaBefore);
+
+  const result = sendLeaderNotification({
+    name: '테스트지원자',
+    studentId: '20260000',
+    grade: '2학년',
+    phone: '010-0000-0000',
+    military: '해당없음',
+    keywordIntro: '이메일 알림 연동 테스트',
+    techStack: 'Python, PyTorch',
+    interviewTimes: '평일 상시 가능',
+    portfolioLinks: '없음',
+    pdfUrl: '',
+    submitDate: nowStr
+  });
+
+  Logger.log('✅ 테스트 메일 발송 성공! 수신자: ' + result.recipients + ' / 남은 쿼터: ' + result.remainingQuota);
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (ss) {
+      ss.toast('📧 [' + result.recipients + '] 주소로 테스트 알림 메일이 발송되었습니다! (스팸함도 확인해주세요)', '메일 발송 테스트 성공', 7);
     }
   } catch (_) {}
 }

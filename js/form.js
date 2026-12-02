@@ -892,6 +892,13 @@
   // --------------------------------------------------------------------------
   // Form Submission & Multi-Channel Delivery (Google Apps Script Webhook + PDF Auto Download)
   // --------------------------------------------------------------------------
+  function generateSubmissionId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return window.crypto.randomUUID();
+    }
+    return `sub_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
 
@@ -901,6 +908,10 @@
     }
 
     const data = collectFormData();
+    const submissionId = generateSubmissionId();
+    const submittedAt = new Date().toLocaleString('ko-KR');
+    data.submission_id = submissionId;
+    data.submitted_at = submittedAt;
 
     // 1. Loading state: 버튼 비활성화 및 텍스트 변경
     setLoadingState(true, '지원서 PDF 생성 및 드라이브 저장 중...');
@@ -917,28 +928,61 @@
         console.error('Local PDF generation warning:', pdfErr);
       }
 
-      // 3. 백엔드(Google Apps Script Web App)로 지원서 데이터 + PDF 바이너리 비동기 전송
+      // 3. 백엔드(Google Apps Script Web App)로 지원서 데이터 + PDF 바이너리 전송
+      let syncedToGas = false;
       const targetGasUrl = getGasUrl();
       if (targetGasUrl && targetGasUrl !== "여기에_배포된_GAS_URL_입력") {
+        const payload = {
+          ...data,
+          submission_id: submissionId,
+          submitted_at: submittedAt,
+          pdf_base64: pdfBase64
+        };
+
         try {
-          const payload = {
-            ...data,
-            pdf_base64: pdfBase64,
-            submitted_at: new Date().toLocaleString('ko-KR')
-          };
-          await fetch(targetGasUrl, {
+          const res = await fetch(targetGasUrl, {
             method: "POST",
-            mode: "no-cors",
             headers: { "Content-Type": "text/plain;charset=utf-8" },
             body: JSON.stringify(payload)
           });
-        } catch (gasErr) {
-          console.warn("Google Apps Script Webhook warning (no-cors expected):", gasErr);
+
+          if (res.ok) {
+            const json = await res.json();
+            if (json && json.status === 'success') {
+              syncedToGas = json.sheet_saved !== false;
+              if (json.pdf_url) {
+                data.pdf_url = json.pdf_url;
+              }
+              if (json.submitted_at) {
+                data.submitted_at = json.submitted_at;
+              }
+              if (json.email_sent === false) {
+                console.warn('GAS notification email warning:', json.email_error || 'MailApp failed');
+              }
+            } else {
+              console.warn('GAS returned error response:', json);
+            }
+          }
+        } catch (corsErr) {
+          console.warn("GAS CORS POST failed, retrying with no-cors:", corsErr);
+          try {
+            await fetch(targetGasUrl, {
+              method: "POST",
+              mode: "no-cors",
+              headers: { "Content-Type": "text/plain;charset=utf-8" },
+              body: JSON.stringify(payload)
+            });
+            syncedToGas = true;
+          } catch (noCorsErr) {
+            console.warn("Google Apps Script Webhook error:", noCorsErr);
+          }
         }
+      } else {
+        console.warn('GAS_WEBAPP_URL이 설정되지 않아 로컬 저장소에만 보관됩니다.');
       }
 
-      // 4. 로컬 관리자 스토리지에도 안전 보관
-      saveToAdminLocalStorage(data);
+      // 4. 로컬 관리자 스토리지에도 누적 보관
+      saveToAdminLocalStorage({ ...data, synced_to_gas: syncedToGas });
 
       // 5. 임시 저장 데이터 정리 및 폼 초기화
       localStorage.removeItem(STORAGE_KEY);
@@ -997,16 +1041,19 @@
   }
 
   // --------------------------------------------------------------------------
-  // Admin Local Storage Persistence
+  // Admin Local Storage Persistence (누적 보관 - 동일 학번 덮어쓰기 방지)
   // --------------------------------------------------------------------------
   function saveToAdminLocalStorage(data) {
     try {
       const list = JSON.parse(localStorage.getItem(ADMIN_STORAGE_KEY) || '[]');
       const itemToSave = {
         ...data,
+        submission_id: data.submission_id || generateSubmissionId(),
         submitted_at: data.submitted_at || new Date().toLocaleString('ko-KR')
       };
-      const existingIndex = list.findIndex(item => item.student_id === data.student_id);
+      const existingIndex = list.findIndex(
+        item => item.submission_id && item.submission_id === itemToSave.submission_id
+      );
       if (existingIndex >= 0) {
         list[existingIndex] = itemToSave;
       } else {
@@ -1158,11 +1205,23 @@
     }
 
     if (gasUrlSaveBtn && gasUrlInput) {
-      gasUrlSaveBtn.addEventListener('click', () => {
+      gasUrlSaveBtn.addEventListener('click', async () => {
         const val = gasUrlInput.value.trim();
         if (val) {
           localStorage.setItem('aione_gas_url', val);
           window.showToast?.('✅ 구글 앱스 스크립트 연동 URL이 저장되었습니다.');
+          try {
+            const pingRes = await fetch(`${val}?action=ping`);
+            if (pingRes.ok) {
+              const pingJson = await pingRes.json();
+              if (pingJson && pingJson.mail_authorized === false) {
+                window.showToast?.('⚠️ GAS 메일 발송 권한이 아직 미승인 상태입니다. Apps Script에서 testEmailNotification()을 1회 실행해주세요.');
+              }
+            }
+          } catch (_) {}
+          if (GAS_WEBAPP_URL === "여기에_배포된_GAS_URL_입력") {
+            console.info('[AIONE LAB] 참고: 현재 URL은 이 브라우저(localStorage)에만 저장되었습니다. 다른 기기 지원자도 연동되려면 js/form.js의 GAS_WEBAPP_URL에도 입력하세요.');
+          }
         } else {
           localStorage.removeItem('aione_gas_url');
           window.showToast?.('ℹ️ 연동 URL이 초기화되었습니다 (로컬 저장소 모드).');
@@ -1493,18 +1552,23 @@
         deleteSelectedBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-xs"></i><span>삭제 중...</span>';
 
         const targets = checkedBoxes.map(cb => ({
-          studentId: cb.getAttribute('data-student-id'),
-          name: cb.getAttribute('data-name')
+          student_id: cb.getAttribute('data-student-id') || '',
+          name: cb.getAttribute('data-name') || '',
+          submitted_at: cb.getAttribute('data-submitted-at') || '',
+          submission_id: cb.getAttribute('data-submission-id') || ''
         }));
-        const targetIds = new Set(targets.map(t => String(t.studentId)));
 
-        // 1. Remove from local memory
-        adminApplicantsData = adminApplicantsData.filter(item => !targetIds.has(String(item.student_id)));
+        // 1. Remove only targeted records from local memory
+        adminApplicantsData = adminApplicantsData.filter(
+          item => !targets.some(t => isSameApplicantRecord(item, t))
+        );
 
-        // 2. Remove from LocalStorage
+        // 2. Remove only targeted records from LocalStorage
         try {
           let localList = JSON.parse(localStorage.getItem(ADMIN_STORAGE_KEY) || '[]');
-          localList = localList.filter(item => !targetIds.has(String(item.student_id)));
+          localList = localList.filter(
+            item => !targets.some(t => isSameApplicantRecord(item, t))
+          );
           localStorage.setItem(ADMIN_STORAGE_KEY, JSON.stringify(localList));
         } catch (_) {}
 
@@ -1515,7 +1579,7 @@
           try {
             await Promise.allSettled(
               targets.map(t => {
-                const delUrl = `${gasUrl}?action=delete_applicant&student_id=${encodeURIComponent(t.studentId)}&name=${encodeURIComponent(t.name || '')}&pw=${encodeURIComponent(adminPw)}`;
+                const delUrl = `${gasUrl}?action=delete_applicant&student_id=${encodeURIComponent(t.student_id)}&name=${encodeURIComponent(t.name)}&submitted_at=${encodeURIComponent(t.submitted_at)}&pw=${encodeURIComponent(adminPw)}`;
                 return fetch(delUrl);
               })
             );
@@ -1614,11 +1678,15 @@
       }
     }
 
-    // Merge strategy: When Google Sheet is connected, it is the authoritative database.
+    // Merge strategy: When Google Sheet is connected, use it as authoritative DB
+    // while preserving any local-only submissions that have not synced to GAS yet.
     if (gasSuccess) {
-      adminApplicantsData = gasList;
+      const unsyncedLocal = localList.filter(item => item && item.synced_to_gas === false);
+      const syncedFromGas = gasList.map(item => ({ ...item, synced_to_gas: true }));
+      const merged = [...unsyncedLocal, ...syncedFromGas];
+      adminApplicantsData = merged;
       try {
-        localStorage.setItem(ADMIN_STORAGE_KEY, JSON.stringify(gasList));
+        localStorage.setItem(ADMIN_STORAGE_KEY, JSON.stringify(merged));
       } catch (_) {}
       if (badge) {
         badge.innerHTML = '<i class="fa-brands fa-google text-[10px] text-emerald-400 mr-1"></i>구글 시트 연동됨';
@@ -1723,7 +1791,7 @@
       const checkboxTd = isMember
         ? ''
         : `<td class="py-3 px-2 text-center">
-             <input type="checkbox" class="admin-select-item form-checkbox rounded text-sky-500 cursor-pointer w-3.5 h-3.5 accent-sky-500" data-student-id="${escapeHtml(app.student_id)}" data-name="${escapeHtml(app.name)}">
+             <input type="checkbox" class="admin-select-item form-checkbox rounded text-sky-500 cursor-pointer w-3.5 h-3.5 accent-sky-500" data-student-id="${escapeHtml(app.student_id)}" data-name="${escapeHtml(app.name)}" data-submitted-at="${escapeHtml(app.submitted_at || '')}" data-submission-id="${escapeHtml(app.submission_id || '')}">
            </td>`;
 
       const deleteBtnHtml = isMember
@@ -1822,17 +1890,13 @@
           deleteBtn.disabled = true;
           deleteBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-[10px]"></i>';
 
-          // 1. Remove from local memory
-          adminApplicantsData = adminApplicantsData.filter(item => {
-            const isMatch = String(item.student_id) === String(app.student_id) &&
-                            (item.submitted_at === app.submitted_at || !item.submitted_at || !app.submitted_at);
-            return !isMatch;
-          });
+          // 1. Remove only this specific submission from local memory
+          adminApplicantsData = adminApplicantsData.filter(item => !isSameApplicantRecord(item, app));
 
-          // 2. Remove from LocalStorage
+          // 2. Remove only this specific submission from LocalStorage
           try {
             let localList = JSON.parse(localStorage.getItem(ADMIN_STORAGE_KEY) || '[]');
-            localList = localList.filter(item => String(item.student_id) !== String(app.student_id));
+            localList = localList.filter(item => !isSameApplicantRecord(item, app));
             localStorage.setItem(ADMIN_STORAGE_KEY, JSON.stringify(localList));
           } catch (_) {}
 
@@ -1841,7 +1905,7 @@
           const adminPw = sessionStorage.getItem('aione_admin_pw') || '';
           if (gasUrl && gasUrl !== "여기에_배포된_GAS_URL_입력") {
             try {
-              const delUrl = `${gasUrl}?action=delete_applicant&student_id=${encodeURIComponent(app.student_id)}&name=${encodeURIComponent(app.name)}&pw=${encodeURIComponent(adminPw)}`;
+              const delUrl = `${gasUrl}?action=delete_applicant&student_id=${encodeURIComponent(app.student_id)}&name=${encodeURIComponent(app.name)}&submitted_at=${encodeURIComponent(app.submitted_at || '')}&pw=${encodeURIComponent(adminPw)}`;
               await fetch(delUrl);
             } catch (err) {
               console.warn('GAS delete error:', err);
@@ -1858,6 +1922,21 @@
     });
 
     updateAdminSelectionState();
+  }
+
+  function isSameApplicantRecord(a, b) {
+    if (!a || !b) return false;
+    if (a.submission_id && b.submission_id) {
+      return String(a.submission_id) === String(b.submission_id);
+    }
+    const sameId = String(a.student_id || '') === String(b.student_id || '');
+    const sameName = String(a.name || '') === String(b.name || '');
+    const dateA = String(a.submitted_at || a.submit_date || '');
+    const dateB = String(b.submitted_at || b.submit_date || '');
+    if (dateA && dateB) {
+      return sameId && sameName && dateA === dateB;
+    }
+    return sameId && sameName;
   }
 
   function escapeHtml(str) {
