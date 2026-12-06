@@ -88,7 +88,12 @@ function doPost(e) {
   try {
     let data = {};
     if (e && e.postData && e.postData.contents) {
-      data = JSON.parse(e.postData.contents);
+      try {
+        data = JSON.parse(e.postData.contents);
+      } catch (parseErr) {
+        Logger.log('JSON.parse warning: ' + parseErr);
+        if (e.parameter) data = e.parameter;
+      }
     } else if (e && e.parameter) {
       data = e.parameter;
     }
@@ -112,30 +117,32 @@ function doPost(e) {
       }
     }
 
-    const name = (data.name || '지원자').trim();
-    const studentId = (data.student_id || '학번미입력').trim();
-    const grade = (data.grade || '-').trim();
-    const phone = (data.phone || '-').trim();
-    const military = (data.military || '-').trim();
-    const keywordIntro = (data.keyword_intro || '-').trim();
-    const motivation = (data.motivation || '-').trim();
-    const problemSolving = (data.problem_solving || '-').trim();
-    const studyPlan = (data.study_plan || '-').trim();
-    const expectation = (data.expectation || '-').trim();
-    const careerPlan = (data.career_plan || '-').trim();
-    const techStack = (data.tech_stack || '없음').trim();
-    const desiredActivities = (data.desired_activities || '없음').trim();
-    const interviewTimes = (data.interview_available_times || '-').trim();
-    const portfolioLinks = (data.portfolio_links || '없음').trim();
+    const name = String(data.name || '지원자').trim();
+    const studentId = String(data.student_id || '학번미입력').trim();
+    const grade = String(data.grade || '-').trim();
+    const phone = String(data.phone || '-').trim();
+    const military = String(data.military || '-').trim();
+    const keywordIntro = String(data.keyword_intro || '-').trim();
+    const motivation = String(data.motivation || '-').trim();
+    const problemSolving = String(data.problem_solving || '-').trim();
+    const studyPlan = String(data.study_plan || '-').trim();
+    const expectation = String(data.expectation || '-').trim();
+    const careerPlan = String(data.career_plan || '-').trim();
+    const techStack = String(data.tech_stack || '없음').trim();
+    const desiredActivities = String(data.desired_activities || '없음').trim();
+    const interviewTimes = String(data.interview_available_times || '-').trim();
+    const portfolioLinks = String(data.portfolio_links || '없음').trim();
     const submitDate = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy. MM. dd HH:mm');
     const uniqueSuffix = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyyMMdd_HHmmss');
 
     // Step A. 구글 드라이브 지정 폴더 접근
     let driveFolder = null;
+    let driveError = '';
     try {
       driveFolder = getApplicationDriveFolder();
     } catch (folderErr) {
-      Logger.log('Drive folder error: ' + folderErr);
+      driveError = folderErr ? folderErr.toString() : 'Drive folder access failed';
+      Logger.log('Drive folder error: ' + driveError);
     }
 
     const pdfFileName = 'AIONE_지원서_' + studentId + '_' + name + '_' + uniqueSuffix + '.pdf';
@@ -155,7 +162,8 @@ function doPost(e) {
           pdfFile = driveFolder.createFile(restoredBlob);
           Logger.log('Successfully created PDF from base64: ' + pdfFileName);
         } catch (decodeErr) {
-          Logger.log('Base64 decode warning: ' + decodeErr);
+          driveError = decodeErr ? decodeErr.toString() : 'Base64 decode failed';
+          Logger.log('Base64 decode warning: ' + driveError);
         }
       }
 
@@ -195,10 +203,12 @@ function doPost(e) {
 
           if (fallbackBlob) {
             pdfFile = driveFolder.createFile(fallbackBlob);
+            driveError = '';
             Logger.log('Successfully created PDF from HTML fallback: ' + pdfFileName);
           }
         } catch (htmlErr) {
-          Logger.log('HTML to PDF fallback warning: ' + htmlErr);
+          driveError = htmlErr ? htmlErr.toString() : 'HTML to PDF fallback failed';
+          Logger.log('HTML to PDF fallback warning: ' + driveError);
         }
       }
     }
@@ -257,6 +267,8 @@ function doPost(e) {
     return ContentService.createTextOutput(JSON.stringify({
       status: 'success',
       message: '지원서가 안전하게 접수되었습니다.',
+      drive_saved: !!pdfFile,
+      drive_error: pdfFile ? '' : (driveError || '구글 드라이브 저장 실패'),
       sheet_saved: !!(sheetResult && sheetResult.saved),
       sheet_error: sheetResult && sheetResult.error ? sheetResult.error : '',
       email_sent: !!emailResult.sent,
@@ -289,7 +301,7 @@ function doPost(e) {
 function doGet(e) {
   const action = (e && e.parameter && e.parameter.action) || 'ping';
 
-  // 1. 단순 핑 테스트 (이메일 발송 권한/잔여 쿼터 상태도 함께 진단)
+  // 1. 단순 핑 테스트 (이메일·드라이브·스프레드시트 연동 상태 함께 진단)
   if (action === 'ping') {
     let mailAuthorized = false;
     let mailQuota = null;
@@ -301,13 +313,50 @@ function doGet(e) {
       mailError = mErr ? mErr.toString() : 'MailApp unauthorized';
     }
 
+    let driveAuthorized = false;
+    let driveFolderName = '';
+    let driveFolderId = '';
+    let driveError = '';
+    try {
+      const folder = getApplicationDriveFolder();
+      if (folder) {
+        driveAuthorized = true;
+        driveFolderName = folder.getName();
+        driveFolderId = folder.getId();
+      }
+    } catch (dErr) {
+      driveError = dErr ? dErr.toString() : 'DriveApp unauthorized';
+    }
+
+    let sheetConnected = false;
+    let sheetName = '';
+    let sheetError = '';
+    try {
+      const ss = SpreadsheetApp.getActiveSpreadsheet();
+      if (ss) {
+        sheetConnected = true;
+        sheetName = ss.getName();
+      } else {
+        sheetError = '활성화된 스프레드시트가 없습니다 (스크립트가 시트에 바인딩되어 있는지 확인하세요).';
+      }
+    } catch (sErr) {
+      sheetError = sErr ? sErr.toString() : 'SpreadsheetApp unauthorized';
+    }
+
     return ContentService.createTextOutput(JSON.stringify({
       status: 'success',
       service: 'AIONE LAB Application & PDF System',
-      version: '2026.2',
+      version: '2026.3',
       mail_authorized: mailAuthorized,
       mail_quota: mailQuota,
-      mail_error: mailError
+      mail_error: mailError,
+      drive_authorized: driveAuthorized,
+      drive_folder_name: driveFolderName,
+      drive_folder_id: driveFolderId,
+      drive_error: driveError,
+      sheet_connected: sheetConnected,
+      sheet_name: sheetName,
+      sheet_error: sheetError
     })).setMimeType(ContentService.MimeType.JSON);
   }
 

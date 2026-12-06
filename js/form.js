@@ -879,10 +879,15 @@
 
   function blobToBase64(blob) {
     return new Promise((resolve) => {
+      if (!blob) {
+        resolve('');
+        return;
+      }
       const reader = new FileReader();
       reader.onloadend = () => {
-        const base64 = reader.result.split(',')[1];
-        resolve(base64);
+        const res = typeof reader.result === 'string' ? reader.result : '';
+        const commaIdx = res.indexOf(',');
+        resolve(commaIdx !== -1 ? res.slice(commaIdx + 1) : res);
       };
       reader.onerror = () => resolve('');
       reader.readAsDataURL(blob);
@@ -930,6 +935,7 @@
 
       // 3. 백엔드(Google Apps Script Web App)로 지원서 데이터 + PDF 바이너리 전송
       let syncedToGas = false;
+      let gasWarnings = [];
       const targetGasUrl = getGasUrl();
       if (targetGasUrl && targetGasUrl !== "여기에_배포된_GAS_URL_입력") {
         const payload = {
@@ -939,6 +945,7 @@
           pdf_base64: pdfBase64
         };
 
+        let corsPostSucceeded = false;
         try {
           const res = await fetch(targetGasUrl, {
             method: "POST",
@@ -946,25 +953,43 @@
             body: JSON.stringify(payload)
           });
 
-          if (res.ok) {
-            const json = await res.json();
-            if (json && json.status === 'success') {
-              syncedToGas = json.sheet_saved !== false;
-              if (json.pdf_url) {
-                data.pdf_url = json.pdf_url;
-              }
-              if (json.submitted_at) {
-                data.submitted_at = json.submitted_at;
-              }
-              if (json.email_sent === false) {
-                console.warn('GAS notification email warning:', json.email_error || 'MailApp failed');
-              }
-            } else {
-              console.warn('GAS returned error response:', json);
-            }
+          if (!res.ok) {
+            throw new Error(`GAS HTTP ${res.status}`);
           }
-        } catch (corsErr) {
-          console.warn("GAS CORS POST failed, retrying with no-cors:", corsErr);
+
+          const json = await res.json();
+          if (!json || json.status !== 'success') {
+            throw new Error((json && json.message) || 'GAS 서버 처리 오류');
+          }
+
+          corsPostSucceeded = true;
+          syncedToGas = json.sheet_saved !== false || json.drive_saved === true || json.email_sent === true;
+          if (json.pdf_url) {
+            data.pdf_url = json.pdf_url;
+          }
+          if (json.submitted_at) {
+            data.submitted_at = json.submitted_at;
+          }
+          if (json.drive_saved === false) {
+            console.warn('GAS Drive save warning:', json.drive_error || 'Drive save failed');
+            gasWarnings.push('구글 드라이브 PDF 저장 실패');
+          }
+          if (json.sheet_saved === false) {
+            console.warn('GAS Sheet save warning:', json.sheet_error || 'Sheet save failed');
+            gasWarnings.push('구글 스프레드시트 기록 실패');
+          }
+          if (json.email_sent === false) {
+            console.warn('GAS notification email warning:', json.email_error || 'MailApp failed');
+            gasWarnings.push('알림 메일 발송 실패');
+          }
+          if (!syncedToGas) {
+            throw new Error(gasWarnings.join(', ') || '백엔드 저장 및 메일 발송에 모두 실패했습니다.');
+          }
+        } catch (postErr) {
+          if (corsPostSucceeded) {
+            throw postErr;
+          }
+          console.warn("GAS CORS POST failed, retrying with no-cors:", postErr);
           try {
             await fetch(targetGasUrl, {
               method: "POST",
@@ -972,13 +997,20 @@
               headers: { "Content-Type": "text/plain;charset=utf-8" },
               body: JSON.stringify(payload)
             });
-            syncedToGas = true;
+            // no-cors 응답은 opaque(상태 확인 불가)이므로 로컬 백업과 함께 주의 안내
+            syncedToGas = false;
+            gasWarnings.push('서버 응답 확인 불가(no-cors 전송)');
           } catch (noCorsErr) {
             console.warn("Google Apps Script Webhook error:", noCorsErr);
+            throw noCorsErr;
           }
         }
       } else {
         console.warn('GAS_WEBAPP_URL이 설정되지 않아 로컬 저장소에만 보관됩니다.');
+      }
+
+      if (gasWarnings.length > 0) {
+        window.showToast?.(`⚠️ 일부 연동 확인 필요: ${gasWarnings.join(', ')} (관리자/랩장에게 문의해주세요)`);
       }
 
       // 4. 로컬 관리자 스토리지에도 누적 보관
@@ -1216,6 +1248,12 @@
               const pingJson = await pingRes.json();
               if (pingJson && pingJson.mail_authorized === false) {
                 window.showToast?.('⚠️ GAS 메일 발송 권한이 아직 미승인 상태입니다. Apps Script에서 testEmailNotification()을 1회 실행해주세요.');
+              }
+              if (pingJson && pingJson.drive_authorized === false) {
+                window.showToast?.('⚠️ GAS 구글 드라이브 접근 권한이 미승인 상태입니다. Apps Script에서 testCreateDrivePdfDirectly()를 1회 실행해주세요.');
+              }
+              if (pingJson && pingJson.sheet_connected === false) {
+                window.showToast?.('⚠️ GAS에 연결된 구글 스프레드시트가 없습니다. 스프레드시트 [확장 프로그램 > Apps Script]에서 배포했는지 확인해주세요.');
               }
             }
           } catch (_) {}
