@@ -488,7 +488,8 @@ function doGet(e) {
  * ----------------------------------------------------------------------------
  */
 function sendLeaderNotification(info) {
-  const subject = '[AIONE LAB] 신규 지원서 접수 알림 (' + info.name + ' / ' + info.studentId + ' / ' + info.grade + ')';
+  info = info || {};
+  const subject = '[AIONE LAB] 신규 지원서 접수 알림 (' + (info.name || '테스트지원자') + ' / ' + (info.studentId || '-') + ' / ' + (info.grade || '-') + ')';
 
   const actionBlockHtml = info.pdfUrl
     ? `<a href="${info.pdfUrl}" target="_blank" style="display: inline-block; background-color: #0284c7; color: #ffffff; text-decoration: none; padding: 13px 28px; font-size: 13.5px; font-weight: 700; border-radius: 8px; box-shadow: 0 4px 12px rgba(2, 132, 199, 0.25);">
@@ -614,6 +615,8 @@ function sendLeaderNotification(info) {
  * ----------------------------------------------------------------------------
  */
 function buildApplicationHtml(data) {
+  data = data || {};
+  const submitDateStr = String(data.submitDate || Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy. MM. dd HH:mm'));
   return `
   <!DOCTYPE html>
   <html>
@@ -736,7 +739,7 @@ function buildApplicationHtml(data) {
         </td>
         <td style="text-align: right; vertical-align: middle;">
           <div class="badge">공식 접수 지원서</div>
-          <div style="font-size: 9px; color: #64748b; margin-top: 4px;">접수일시: ${escapeHtml(data.submitDate)}</div>
+          <div style="font-size: 9px; color: #64748b; margin-top: 4px;">접수일시: ${escapeHtml(submitDateStr)}</div>
         </td>
       </tr>
     </table>
@@ -825,7 +828,7 @@ function buildApplicationHtml(data) {
         대전대학교 컴퓨터공학 인공지능 연구실(AIONE LAB) 연구원으로 지원합니다.
       </p>
       <div style="font-size: 11px; font-weight: 700; color: #0f172a; margin-bottom: 10px;">
-        ${escapeHtml(data.submitDate.split(' ')[0])}
+        ${escapeHtml(submitDateStr.split(' ')[0])}
       </div>
       <div style="text-align: right; padding-right: 20px; font-size: 11px; font-weight: 700;">
         지원자: <strong style="border-bottom: 1.5px solid #0f172a; padding: 0 15px;">${escapeHtml(data.name)}</strong> (인 또는 서명)
